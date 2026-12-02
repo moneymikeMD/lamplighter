@@ -25,7 +25,10 @@ use lampl_embed::{
 };
 use lampl_store_pg::PgStore;
 
-pub use auth::{KeyError, KeyStore, add_key, generate_key, hash_key, list_keys, revoke_key};
+pub use auth::{
+    KeyEntry, KeyError, KeyStore, Projects, Scope, add_key, add_scoped_key, generate_key, hash_key,
+    list_entries, list_keys, revoke_key,
+};
 pub use health::EmbedStatus;
 pub use worker::{WorkerError, embed_pending, probe, probe_bounded};
 
@@ -204,7 +207,7 @@ pub struct Args {
     /// Postgres URL (default: $LAMPL_DATABASE_URL; prefer the environment so the password stays out of argv)
     #[arg(long)]
     database_url: Option<String>,
-    /// File of `<client> <sha256-hex>` lines (default: $LAMPL_KEYS_FILE); manage with `lampl serve keys`
+    /// File of `<client> <sha256-hex> [read=..] [write=..] [delete=..]` lines (default: $LAMPL_KEYS_FILE); manage with `lampl serve keys`
     #[arg(long)]
     keys_file: Option<PathBuf>,
     /// Use an HTTP embedding endpoint instead of the in-process model
@@ -253,9 +256,20 @@ enum Sub {
 
 #[derive(clap::Subcommand, Debug)]
 enum KeysAction {
-    /// Create a key for a client; the key is printed once and only its hash is stored
-    Add { name: String },
-    /// List client names
+    /// Create a key for a client; the key is printed once and only its hash is stored. With no scope flag the key is unscoped (reads, writes and deletes everywhere)
+    Add {
+        name: String,
+        /// Projects the key may read, comma-separated, or `*` for all; with any scope flag, omitted means none
+        #[arg(long, value_name = "PROJECTS|*")]
+        read: Option<String>,
+        /// Projects the key may write (store and link), comma-separated, or `*`; with any scope flag, omitted means none
+        #[arg(long, value_name = "PROJECTS|*")]
+        write: Option<String>,
+        /// Let the key delete memories it can write
+        #[arg(long)]
+        delete: bool,
+    },
+    /// List clients and their scopes
     List,
     /// Revoke a client's key
     Revoke { name: String },
@@ -266,14 +280,32 @@ fn keys_command(keys_file: Option<PathBuf>, action: &KeysAction) -> Result<(), S
         .or_else(|| std::env::var_os("LAMPL_KEYS_FILE").map(PathBuf::from))
         .ok_or("no keys file: set LAMPL_KEYS_FILE or pass --keys-file")?;
     match action {
-        KeysAction::Add { name } => {
-            let key = add_key(&path, name).map_err(|e| e.to_string())?;
+        KeysAction::Add {
+            name,
+            read,
+            write,
+            delete,
+        } => {
+            let scope = if read.is_none() && write.is_none() && !delete {
+                None
+            } else {
+                let mut s = Scope::none();
+                if let Some(r) = read {
+                    s.read = Projects::parse(r).map_err(|e| e.to_string())?;
+                }
+                if let Some(w) = write {
+                    s.write = Projects::parse(w).map_err(|e| e.to_string())?;
+                }
+                s.delete = *delete;
+                Some(s)
+            };
+            let key = add_scoped_key(&path, name, scope.as_ref()).map_err(|e| e.to_string())?;
             println!("{key}");
             eprintln!("key for `{name}` created; this is the only time it is shown");
         }
         KeysAction::List => {
-            for name in list_keys(&path).map_err(|e| e.to_string())? {
-                println!("{name}");
+            for entry in list_entries(&path).map_err(|e| e.to_string())? {
+                println!("{entry}");
             }
         }
         KeysAction::Revoke { name } => {

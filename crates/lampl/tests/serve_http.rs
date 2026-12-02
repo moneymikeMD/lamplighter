@@ -13,8 +13,8 @@ use axum::http::{HeaderMap, Method, Request, StatusCode};
 use clap::Parser;
 use http_body_util::BodyExt;
 use lampl::serve::{
-    API_VERSION, API_VERSION_HEADER, AppState, EmbedMode, KeyStore, SharedEmbedder, embed_pending,
-    generate_key, hash_key, probe, router,
+    API_VERSION, API_VERSION_HEADER, AppState, EmbedMode, KeyStore, Projects, Scope,
+    SharedEmbedder, embed_pending, generate_key, hash_key, probe, router,
 };
 use lampl_embed::{EmbedError, Embedder};
 use serde_json::{Value, json};
@@ -1234,5 +1234,510 @@ async fn pg_scoped_recall_adds_the_global_projects_unless_strict() {
         ["homelab"],
         "with no global projects configured a scoped recall is exact"
     );
+    db.drop_db().await;
+}
+
+fn scoped_keys_file(specs: &[&str]) -> (PathBuf, Vec<String>) {
+    let keys: Vec<String> = specs.iter().map(|_| generate_key().unwrap()).collect();
+    let text: String = specs
+        .iter()
+        .zip(&keys)
+        .enumerate()
+        .map(|(i, (opts, k))| format!("k{i} {} {opts}\n", hash_key(k)))
+        .collect();
+    let path = std::env::temp_dir().join(format!("lampl-keys-scoped-{}", Uuid::now_v7()));
+    std::fs::write(&path, text).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    (path, keys)
+}
+
+async fn scoped_harness(db: &TestDb, specs: &[&str]) -> (Arc<AppState>, Router, Vec<String>) {
+    let store = lampl_store_pg::PgStore::connect(&db.url)
+        .await
+        .expect("connect");
+    let (path, keys) = scoped_keys_file(specs);
+    let state = AppState::new(
+        store,
+        FakeEmbedder::new(false),
+        EmbedMode::Endpoint,
+        KeyStore::open(&path).unwrap(),
+        0.95,
+    );
+    (Arc::clone(&state), router(state), keys)
+}
+
+async fn store_in(app: &Router, key: &str, project: &str, title: &str) -> Reply {
+    let mut m = memory(title, &format!("{title} notes"));
+    m["project"] = json!(project);
+    call(app, Method::POST, "/v1/memories", Some(key), Some(m)).await
+}
+
+#[test]
+fn scoped_keys_lines_parse_and_a_bad_option_fails_closed() {
+    let (path, keys) = scoped_keys_file(&[
+        "",
+        "read=* write=assistant delete=no",
+        "read=a,b write=a delete=yes",
+        "delete=no",
+    ]);
+    let store = KeyStore::open(&path).unwrap();
+    assert_eq!(
+        store.lookup(&keys[0]).unwrap().scope,
+        None,
+        "no options is unscoped"
+    );
+    let only = |ps: &[&str]| Projects::Only(ps.iter().map(|p| (*p).to_owned()).collect());
+    assert_eq!(
+        store.lookup(&keys[1]).unwrap().scope,
+        Some(Scope {
+            read: Projects::All,
+            write: only(&["assistant"]),
+            delete: false
+        })
+    );
+    assert_eq!(
+        store.lookup(&keys[2]).unwrap().scope,
+        Some(Scope {
+            read: only(&["a", "b"]),
+            write: only(&["a"]),
+            delete: true
+        })
+    );
+    assert_eq!(
+        store.lookup(&keys[3]).unwrap().scope,
+        Some(Scope::none()),
+        "an option makes the key scoped; what it omits is denied"
+    );
+    for bad in [
+        "read=",
+        "read=*,a",
+        "read=a,,b",
+        "write=a write=b",
+        "delete=maybe",
+        "delete",
+        "admin=yes",
+        "read=a=b",
+    ] {
+        let (path, _) = scoped_keys_file(&["", bad]);
+        let err = KeyStore::open(&path).expect_err(bad);
+        assert!(
+            matches!(err, lampl::serve::KeyError::Malformed { line: 2 }),
+            "{bad}: {err}"
+        );
+    }
+}
+
+#[test]
+fn scoped_keys_add_writes_the_options_and_list_shows_them() {
+    let path = std::env::temp_dir().join(format!("lampl-keys-scoped-cli-{}", Uuid::now_v7()));
+    let mac = lampl::serve::add_key(&path, "mac").unwrap();
+    let scope = Scope {
+        read: Projects::All,
+        write: Projects::parse("assistant").unwrap(),
+        delete: false,
+    };
+    let hermes = lampl::serve::add_scoped_key(&path, "hermes", Some(&scope)).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains(&format!(
+        "hermes {} read=* write=assistant delete=no",
+        hash_key(&hermes)
+    )));
+    assert!(text.contains(&format!("mac {}\n", hash_key(&mac))));
+    let listed: Vec<String> = lampl::serve::list_entries(&path)
+        .unwrap()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        listed,
+        ["hermes\tread=* write=assistant delete=no", "mac\tunscoped"]
+    );
+    let store = KeyStore::open(&path).unwrap();
+    assert_eq!(store.lookup(&hermes).unwrap().scope, Some(scope));
+    assert_eq!(store.authenticate(&mac).as_deref(), Some("mac"));
+    assert!(Projects::parse("a b").is_err() && Projects::parse("").is_err());
+}
+
+#[tokio::test]
+async fn pg_scoped_keys_an_unscoped_line_keeps_full_access() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let (_state, app, keys) = scoped_harness(&db, &[""]).await;
+    let k = keys[0].as_str();
+    let a = store_in(&app, k, "homelab", "alpha").await;
+    let b = store_in(&app, k, "assistant", "beta").await;
+    assert_eq!(
+        (a.status, b.status),
+        (StatusCode::CREATED, StatusCode::CREATED)
+    );
+    let (ida, idb) = (a.json()["id"].clone(), b.json()["id"].clone());
+    let link = call(
+        &app,
+        Method::POST,
+        "/v1/links",
+        Some(k),
+        Some(json!({"from_id": idb, "to_id": ida, "link_type": "SOLVES"})),
+    )
+    .await;
+    assert_eq!(link.status, StatusCode::CREATED);
+    let list = call(&app, Method::GET, "/v1/memories", Some(k), None).await;
+    assert_eq!(list.json()["memories"].as_array().unwrap().len(), 2);
+    let import = send(&app, Method::POST, "/v1/import", Some(k), Vec::new()).await;
+    assert_eq!(import.status, StatusCode::OK);
+    let del = call(
+        &app,
+        Method::DELETE,
+        &format!("/v1/memories/{}", ida.as_str().unwrap()),
+        Some(k),
+        None,
+    )
+    .await;
+    assert_eq!(del.status, StatusCode::OK);
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn pg_scoped_keys_store_and_link_need_the_write_scope() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let (_state, app, keys) = scoped_harness(&db, &["", "read=* write=assistant"]).await;
+    let (admin, scoped) = (keys[0].as_str(), keys[1].as_str());
+    let other = store_in(&app, admin, "homelab", "theirs").await.json();
+    let denied = store_in(&app, scoped, "homelab", "intruder").await;
+    assert_eq!(denied.status, StatusCode::FORBIDDEN);
+    assert_eq!(denied.json(), json!({"error": "forbidden"}), "no detail");
+    let mine = store_in(&app, scoped, "assistant", "mine").await;
+    assert_eq!(mine.status, StatusCode::CREATED);
+    let mine2 = store_in(&app, scoped, "assistant", "mine too").await.json();
+    let link = |from: Value, to: Value| {
+        let app = app.clone();
+        async move {
+            call(
+                &app,
+                Method::POST,
+                "/v1/links",
+                Some(scoped),
+                Some(json!({"from_id": from, "to_id": to, "link_type": "SUPERSEDES"})),
+            )
+            .await
+            .status
+        }
+    };
+    let (m1, m2, o) = (
+        mine.json()["id"].clone(),
+        mine2["id"].clone(),
+        other["id"].clone(),
+    );
+    assert_eq!(link(m1.clone(), o.clone()).await, StatusCode::FORBIDDEN);
+    assert_eq!(link(o.clone(), m1.clone()).await, StatusCode::FORBIDDEN);
+    assert_eq!(link(m2, m1).await, StatusCode::CREATED);
+    let count = call(
+        &app,
+        Method::GET,
+        "/v1/memories?project=homelab",
+        Some(admin),
+        None,
+    )
+    .await;
+    assert_eq!(count.json()["memories"].as_array().unwrap().len(), 1);
+    let import = send(&app, Method::POST, "/v1/import", Some(scoped), Vec::new()).await;
+    assert_eq!(import.status, StatusCode::FORBIDDEN);
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn pg_scoped_keys_reads_outside_the_scope_are_hidden() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let (_state, app, keys) = scoped_harness(&db, &["", "read=assistant write=assistant"]).await;
+    let (admin, scoped) = (keys[0].as_str(), keys[1].as_str());
+    let q = "zebra crossing rotation";
+    let mut ids = Vec::new();
+    for project in ["assistant", "general", "homelab"] {
+        let r = store_in(&app, admin, project, q).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+        ids.push(r.json()["id"].as_str().unwrap().to_owned());
+    }
+    let (mine, global, theirs) = (&ids[0], &ids[1], &ids[2]);
+    let link = call(
+        &app,
+        Method::POST,
+        "/v1/links",
+        Some(admin),
+        Some(json!({"from_id": theirs, "to_id": mine, "link_type": "SOLVES"})),
+    )
+    .await;
+    assert_eq!(link.status, StatusCode::CREATED);
+
+    let get = |id: String| {
+        let app = app.clone();
+        async move {
+            call(
+                &app,
+                Method::GET,
+                &format!("/v1/memories/{id}"),
+                Some(scoped),
+                None,
+            )
+            .await
+        }
+    };
+    assert_eq!(get(mine.clone()).await.status, StatusCode::OK);
+    let hidden = get(theirs.clone()).await;
+    let unknown = get(Uuid::now_v7().to_string()).await;
+    assert_eq!(hidden.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        hidden.json(),
+        unknown.json(),
+        "same answer as an unknown id"
+    );
+    let related = call(
+        &app,
+        Method::GET,
+        &format!("/v1/memories/{theirs}/related"),
+        Some(scoped),
+        None,
+    )
+    .await;
+    assert_eq!(related.status, StatusCode::NOT_FOUND);
+    let related = call(
+        &app,
+        Method::GET,
+        &format!("/v1/memories/{mine}/related"),
+        Some(scoped),
+        None,
+    )
+    .await;
+    assert_eq!(
+        related.json(),
+        json!([]),
+        "a link to a hidden memory is not shown"
+    );
+
+    let projects_of = |v: &Value, key: &str| -> Vec<String> {
+        v[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                let m = if key == "hits" { &m["memory"] } else { m };
+                m["project"].as_str().unwrap().to_owned()
+            })
+            .collect()
+    };
+    let list = call(&app, Method::GET, "/v1/memories", Some(scoped), None)
+        .await
+        .json();
+    assert_eq!(projects_of(&list, "memories"), ["assistant"]);
+    let list = call(
+        &app,
+        Method::GET,
+        "/v1/memories?project=homelab",
+        Some(scoped),
+        None,
+    )
+    .await
+    .json();
+    assert!(projects_of(&list, "memories").is_empty());
+    for (body, want) in [
+        (json!({"query": q}), vec!["assistant"]),
+        (
+            json!({"query": q, "project": "assistant"}),
+            vec!["assistant"],
+        ),
+        (json!({"query": q, "project": "homelab"}), vec![]),
+    ] {
+        let r = call(
+            &app,
+            Method::POST,
+            "/v1/recall",
+            Some(scoped),
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK);
+        let got = projects_of(&r.json(), "hits");
+        assert_eq!(
+            got, want,
+            "{body}: the global memory {global} must not leak"
+        );
+    }
+    let all = call(
+        &app,
+        Method::POST,
+        "/v1/recall",
+        Some(admin),
+        Some(json!({"query": q, "project": "assistant"})),
+    )
+    .await;
+    assert_eq!(
+        projects_of(&all.json(), "hits").len(),
+        2,
+        "the global project is found by an unscoped key"
+    );
+
+    let export = send(
+        &app,
+        Method::GET,
+        "/v1/export?vectors=false",
+        Some(scoped),
+        Vec::new(),
+    )
+    .await;
+    let lines: Vec<Value> = std::str::from_utf8(&export.bytes)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let end = lines.last().unwrap();
+    assert_eq!(
+        (end["memories"].as_u64(), end["links"].as_u64()),
+        (Some(1), Some(0))
+    );
+    assert!(
+        lines
+            .iter()
+            .filter(|l| l["kind"] == "memory")
+            .all(|l| l["project"] == "assistant")
+    );
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn pg_scoped_keys_delete_needs_delete_yes_and_the_write_scope() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let (_state, app, keys) = scoped_harness(
+        &db,
+        &[
+            "",
+            "read=* write=assistant delete=no",
+            "read=* write=assistant delete=yes",
+            "read=assistant write=assistant delete=yes",
+        ],
+    )
+    .await;
+    let admin = keys[0].as_str();
+    let mine = store_in(&app, admin, "assistant", "mine").await.json()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let theirs = store_in(&app, admin, "homelab", "theirs").await.json()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let del = |key: usize, id: String| {
+        let (app, key) = (app.clone(), keys[key].clone());
+        async move {
+            call(
+                &app,
+                Method::DELETE,
+                &format!("/v1/memories/{id}"),
+                Some(&key),
+                None,
+            )
+            .await
+        }
+    };
+    let no = del(1, mine.clone()).await;
+    assert_eq!(no.status, StatusCode::FORBIDDEN);
+    assert_eq!(no.json(), json!({"error": "forbidden"}));
+    assert_eq!(
+        del(2, theirs.clone()).await.status,
+        StatusCode::FORBIDDEN,
+        "readable but not writable"
+    );
+    let hidden = del(3, theirs.clone()).await;
+    assert_eq!(
+        hidden.status,
+        StatusCode::NOT_FOUND,
+        "not readable: existence is not revealed"
+    );
+    let unknown = Uuid::now_v7();
+    let unknown_reply = del(3, unknown.to_string()).await;
+    assert_eq!(unknown_reply.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        (hidden.json(), unknown_reply.json()),
+        (
+            json!({"error": format!("memory {theirs} not found")}),
+            json!({"error": format!("memory {unknown} not found")})
+        ),
+        "the same answer as an unknown id"
+    );
+    assert_eq!(del(2, mine.clone()).await.status, StatusCode::OK);
+    let kept = call(
+        &app,
+        Method::GET,
+        &format!("/v1/memories/{theirs}"),
+        Some(admin),
+        None,
+    )
+    .await;
+    assert_eq!(
+        kept.status,
+        StatusCode::OK,
+        "the refused deletes left it in place"
+    );
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn pg_scoped_keys_the_first_intended_key_reads_everything_and_writes_only_assistant() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let path = std::env::temp_dir().join(format!("lampl-keys-first-{}", Uuid::now_v7()));
+    let admin = lampl::serve::add_key(&path, "mac").unwrap();
+    let scope = Scope {
+        read: Projects::All,
+        write: Projects::parse("assistant").unwrap(),
+        delete: false,
+    };
+    let hermes = lampl::serve::add_scoped_key(&path, "hermes", Some(&scope)).unwrap();
+    let store = lampl_store_pg::PgStore::connect(&db.url).await.unwrap();
+    let state = AppState::new(
+        store,
+        FakeEmbedder::new(false),
+        EmbedMode::Endpoint,
+        KeyStore::open(&path).unwrap(),
+        0.95,
+    );
+    let app = router(state);
+    let theirs = store_in(&app, &admin, "homelab", "theirs").await.json()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let read = call(
+        &app,
+        Method::GET,
+        &format!("/v1/memories/{theirs}"),
+        Some(&hermes),
+        None,
+    )
+    .await;
+    assert_eq!(read.status, StatusCode::OK);
+    assert_eq!(
+        store_in(&app, &hermes, "assistant", "mine").await.status,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        store_in(&app, &hermes, "homelab", "rewrite").await.status,
+        StatusCode::FORBIDDEN
+    );
+    let del = call(
+        &app,
+        Method::DELETE,
+        &format!("/v1/memories/{theirs}"),
+        Some(&hermes),
+        None,
+    )
+    .await;
+    assert_eq!(del.status, StatusCode::FORBIDDEN);
+    let list = call(&app, Method::GET, "/v1/memories", Some(&hermes), None).await;
+    assert_eq!(list.json()["memories"].as_array().unwrap().len(), 2);
     db.drop_db().await;
 }
