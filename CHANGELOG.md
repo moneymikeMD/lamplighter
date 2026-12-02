@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.9.0](https://github.com/moneymikeMD/lamplighter/compare/v0.8.0...v0.9.0) (2026-12-02)
+
+
+### Features
+
+* **hermes:** add a Hermes Agent memory-provider plugin (LAMP-39) ([#62](https://github.com/moneymikeMD/lamplighter/issues/62)) ([e427164](https://github.com/moneymikeMD/lamplighter/commit/e4271644e213e107b0ac06b4fcdcc4423288b69c))
+* **serve:** scope API keys to read and write projects and a delete permission (LAMP-40) ([#63](https://github.com/moneymikeMD/lamplighter/issues/63)) ([2361e3a](https://github.com/moneymikeMD/lamplighter/commit/2361e3a42d44232e6dcdf428d1764da49e7ac820))
+
 ## [0.8.0](https://github.com/moneymikeMD/lamplighter/compare/v0.7.0...v0.8.0) (2026-11-26)
 
 
