@@ -19,7 +19,7 @@ Every setting, with where it is read. Verified against `crates/lampl/src` at 0.1
 | Flag | Environment | Default | Meaning |
 | --- | --- | --- | --- |
 | `--database-url` | `LAMPL_DATABASE_URL` | required | Postgres URL. Prefer the environment. The URL must name the role; an empty or `anonymous` role is refused. For a Unix socket, URL-encode the directory as the host: `postgresql://USER@%2Ftmp/lampl` (see [modes/serve-postgres.md](modes/serve-postgres.md#local-postgres-over-a-unix-socket)) |
-| `--keys-file` | `LAMPL_KEYS_FILE` | required | `<client> <sha256-hex>` lines, mode 600. Refuses to start missing, empty or group/world readable |
+| `--keys-file` | `LAMPL_KEYS_FILE` | required | `<client> <sha256-hex> [read=<projects\|*>] [write=<projects\|*>] [delete=yes\|no]` lines, mode 600. Refuses to start missing, empty, malformed or group/world readable. No options is an unscoped key; see [api.md](api.md#key-scopes) |
 | `--listen` | | `127.0.0.1:7878` | Address to bind |
 | `--embed-endpoint` | | in-process model | HTTP embedding endpoint |
 | `--embed-endpoint-kind` | | `openai` | `openai` or `ollama` |
@@ -34,7 +34,8 @@ Every setting, with where it is read. Verified against `crates/lampl/src` at 0.1
 
 `lampl serve` writes its logs to stderr, never stdout. Lines carry ANSI colour only when stderr is a terminal and `NO_COLOR` is unset or empty, so a service manager (a launchd `StandardErrorPath`, systemd's journal) receives plain text. Capture stderr, not stdout.
 
-`lampl serve keys add|list|revoke NAME` takes `--keys-file` or `LAMPL_KEYS_FILE`.
+`lampl serve keys add|list|revoke NAME` takes `--keys-file` or `LAMPL_KEYS_FILE`. `keys add NAME --read P,..|'*' --write P,..|'*' --delete` writes a scoped key: with any of the three flags, an
+omitted `--read` or `--write` grants no project and delete stays off; with none it writes an unscoped key ([api.md](api.md#key-scopes)).
 
 ## Plugin hook (Claude Code)
 

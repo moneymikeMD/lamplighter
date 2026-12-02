@@ -13,12 +13,40 @@ Every response, including errors and `/health`, carries `X-Lampl-Api-Version: <i
 Keys are managed with the keys file named by `--keys-file` or `$LAMPL_KEYS_FILE`:
 
 ```
-lampl serve keys add <client>      # prints the key once; stores only its SHA-256
-lampl serve keys list              # client names
-lampl serve keys revoke <client>   # that client alone loses access
+lampl serve keys add <client> [--read P,..|*] [--write P,..|*] [--delete]   # prints the key once; stores only its SHA-256
+lampl serve keys list                                                        # client names and scopes
+lampl serve keys revoke <client>                                             # that client alone loses access
 ```
 
-The file holds `<client> <sha256-hex>` lines (`#` comments allowed, created owner-only; the server refuses to start if the file is readable by group or others). The running server re-reads it within a second of a change, so adding or revoking needs no restart; a malformed or unreadable edit fails closed: every keyed request gets 401 and `/health` answers 503 until the file is fixed (a revoke must take effect). The server will not start with no keys file or an empty one.
+The file holds `<client> <sha256-hex> [read=<projects|*>] [write=<projects|*>] [delete=yes|no]` lines (`#` comments allowed, created owner-only; the server refuses to start if the file is
+readable by group or others). The running server re-reads it within a second of a change, so adding or revoking needs no restart; a malformed or unreadable edit fails closed: every keyed request gets 401 and `/health` answers 503 until the file is fixed (a revoke must take effect). The server will not start with no keys file or an empty one.
+
+### Key scopes
+
+A line with no options is an **unscoped** key: it reads and writes every project and may delete, exactly as before scopes existed, so existing keys need no change. A line with any option is
+**scoped**, and what it omits is denied: `read=` and `write=` take a comma-separated project list or `*` for every project, an omitted `read` or `write` means no project, and `delete` is `no` unless
+the line says `delete=yes`. `lampl serve keys add` with no scope flag writes an unscoped line; with `--read`, `--write` or `--delete` it writes a scoped one. `keys list` prints each client with
+`unscoped` or its options. An unknown, repeated or empty option, a project name with whitespace, `=` or `#`, or `*` mixed with project names makes the line malformed, which fails closed like any
+other malformed keys file: the server refuses to start, or a running server refuses every key until the file is fixed.
+
+The server enforces the scope on every request:
+
+| Endpoint | Needs |
+| --- | --- |
+| `GET /v1/memories/{id}`, `GET /v1/memories/{id}/related` | the memory's project in `read`; related memories outside it are left out |
+| `GET /v1/memories`, `GET /v1/export` | only memories in `read` are listed; export carries only links whose both ends are readable |
+| `POST /v1/recall` | the searched projects, including the server's global projects, are cut to `read`; without `project` it searches every readable project |
+| `POST /v1/memories` | the body's `project` in `write` |
+| `POST /v1/links` | both memories readable and in `write` |
+| `DELETE /v1/memories/{id}` | `delete=yes`, and the memory readable and in `write` |
+| `POST /v1/import` | `read=*` and `write=*`: an import's skip counts would reveal which ids exist |
+
+A write outside the scope answers `403` with `{"error": "forbidden"}` and no detail. A memory outside the read scope answers `404` with the same body as an id that does not exist, so a scoped key
+cannot tell whether it exists. `/health` and `POST /v1/embed/retry-failed` accept any valid key. A key that reads every project, writes only its own and cannot delete:
+
+```
+lampl serve keys add hermes --read '*' --write assistant
+```
 
 ## Configuration
 
@@ -76,12 +104,13 @@ Body: `memory_type` (`fact`, `decision`, `problem`, `fix`, `procedure`, `gotcha`
 
 ### `GET /v1/memories/{id}`
 
-The memory, including superseded ones. `404` if unknown.
+The memory, including superseded ones. `404` if unknown or outside the key's read scope.
 
 ### `DELETE /v1/memories/{id}`
 
 Permanently removes the memory, its vector and every link to or from it, in one transaction, and answers `200` with `{"id": "<id>", "links_removed": <n>}`. The memories at the other end of
-those links are kept; only the links go. `404` if the id is unknown, so deleting the same id twice reports not found the second time. There is no undo: export first if you may want it back.
+those links are kept; only the links go. `404` if the id is unknown or outside the key's read scope, so deleting the same id twice reports not found the second time; `403` for a key without `delete=yes` or
+without the memory's project in its write scope. There is no undo: export first if you may want it back.
 
 Each deletion writes one `info` line to the server log, `memory deleted` with the `id`, the `client` (the key's name in the keys file) and `links_removed`; the title and body are never logged,
 so deleting a leaked secret does not copy it into the log. Delete is for mistakes: a test row, an import duplicate, a secret. To retire a memory that was once true, link its replacement to it

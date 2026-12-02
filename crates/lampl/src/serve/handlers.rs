@@ -17,7 +17,7 @@ use sqlx::PgPool;
 use sqlx::error::DatabaseError;
 use uuid::Uuid;
 
-use super::auth::ClientName;
+use super::auth::{ClientName, Projects, Scope};
 use super::error::ApiError;
 use super::worker::embed_texts;
 use super::{API_VERSION, AppState};
@@ -92,6 +92,22 @@ impl From<Link> for LinkDto {
     }
 }
 
+fn read_filter(scope: &Scope) -> Option<Vec<String>> {
+    match &scope.read {
+        Projects::All => None,
+        Projects::Only(set) => Some(set.iter().cloned().collect()),
+    }
+}
+
+async fn readable(state: &AppState, scope: &Scope, id: Uuid) -> Result<Memory, ApiError> {
+    state
+        .store
+        .get(id)
+        .await?
+        .filter(|m| scope.read.allows(&m.project))
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, format!("memory {id} not found")))
+}
+
 fn parse_type(s: &str) -> Result<MemoryType, ApiError> {
     s.parse()
         .map_err(|e: lampl_core::ParseError| ApiError::bad_request(e.to_string()))
@@ -120,10 +136,14 @@ fn default_importance() -> f32 {
 
 pub(crate) async fn store_memory(
     State(state): State<Arc<AppState>>,
+    Extension(scope): Extension<Scope>,
     Json(b): Json<StoreBody>,
 ) -> Result<(StatusCode, Json<MemoryDto>), ApiError> {
     if b.title.trim().is_empty() || b.project.trim().is_empty() {
         return Err(ApiError::bad_request("title and project must not be empty"));
+    }
+    if !scope.write.allows(&b.project) {
+        return Err(ApiError::forbidden());
     }
     let new = NewMemory {
         memory_type: parse_type(&b.memory_type)?,
@@ -140,12 +160,14 @@ pub(crate) async fn store_memory(
 
 pub(crate) async fn get_memory(
     State(state): State<Arc<AppState>>,
+    Extension(scope): Extension<Scope>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<MemoryDto>, ApiError> {
     state
         .store
         .get(id)
         .await?
+        .filter(|m| scope.read.allows(&m.project))
         .map(|m| Json(m.into()))
         .ok_or_else(ApiError::not_found)
 }
@@ -160,8 +182,18 @@ pub(crate) struct DeleteOut {
 pub(crate) async fn delete_memory(
     State(state): State<Arc<AppState>>,
     Extension(ClientName(client)): Extension<ClientName>,
+    Extension(scope): Extension<Scope>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<DeleteOut>, ApiError> {
+    if !scope.delete {
+        return Err(ApiError::forbidden());
+    }
+    if !scope
+        .write
+        .allows(&readable(&state, &scope, id).await?.project)
+    {
+        return Err(ApiError::forbidden());
+    }
     let links_removed =
         state.store.delete(id).await?.ok_or_else(|| {
             ApiError::new(StatusCode::NOT_FOUND, format!("memory {id} not found"))
@@ -188,16 +220,19 @@ pub(crate) struct ListOut {
 
 pub(crate) async fn list_memories(
     State(state): State<Arc<AppState>>,
+    Extension(scope): Extension<Scope>,
     Query(p): Query<ListParams>,
 ) -> Result<Json<ListOut>, ApiError> {
     let limit = p.limit.unwrap_or(50).clamp(1, LIST_MAX);
     let memories: Vec<MemoryDto> = sqlx::query_as(
         "SELECT id, memory_type, title, body, tags, project, importance, created_at, updated_at, embedding_model, embedding_digest \
-         FROM memories WHERE ($1::text IS NULL OR project = $1) AND ($2::uuid IS NULL OR id > $2) ORDER BY id LIMIT $3",
+         FROM memories WHERE ($1::text IS NULL OR project = $1) AND ($2::uuid IS NULL OR id > $2) \
+         AND ($4::text[] IS NULL OR project = ANY($4)) ORDER BY id LIMIT $3",
     )
     .bind(&p.project)
     .bind(p.after)
     .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+    .bind(read_filter(&scope))
     .fetch_all(state.store.pool())
     .await?;
     let next_after = if memories.len() == limit {
@@ -276,11 +311,25 @@ fn coverage_norm_override() -> Option<CoverageNorm> {
 
 pub(crate) async fn recall(
     State(state): State<Arc<AppState>>,
+    Extension(scope): Extension<Scope>,
     Json(b): Json<RecallBody>,
 ) -> Result<Json<RecallOut>, ApiError> {
     let mut q = RecallQuery::new(b.query.clone());
     q.projects =
         lampl_core::recall_projects(b.project.as_deref(), b.strict, &state.global_projects());
+    if let Projects::Only(set) = &scope.read {
+        q.projects = if q.projects.is_empty() {
+            set.iter().cloned().collect()
+        } else {
+            q.projects.into_iter().filter(|p| set.contains(p)).collect()
+        };
+        if q.projects.is_empty() {
+            return Ok(Json(RecallOut {
+                mode: "full-text",
+                hits: Vec::new(),
+            }));
+        }
+    }
     q.limit = b.limit.unwrap_or(10).clamp(1, MAX_LIMIT);
     if let Some(f) = floor_override() {
         q.floor = f;
@@ -339,9 +388,18 @@ fn default_strength() -> f32 {
 
 pub(crate) async fn create_link(
     State(state): State<Arc<AppState>>,
+    Extension(scope): Extension<Scope>,
     Json(b): Json<LinkBody>,
 ) -> Result<(StatusCode, Json<LinkDto>), ApiError> {
     let t = parse_link_type(&b.link_type)?;
+    for id in [b.from_id, b.to_id] {
+        if !scope
+            .write
+            .allows(&readable(&state, &scope, id).await?.project)
+        {
+            return Err(ApiError::forbidden());
+        }
+    }
     let link = state.store.link(b.from_id, b.to_id, t, b.strength).await?;
     Ok((StatusCode::CREATED, Json(link.into())))
 }
@@ -355,16 +413,16 @@ pub(crate) struct RelatedOut {
 
 pub(crate) async fn related(
     State(state): State<Arc<AppState>>,
+    Extension(scope): Extension<Scope>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Vec<RelatedOut>>, ApiError> {
-    if state.store.get(id).await?.is_none() {
-        return Err(ApiError::not_found());
-    }
+    readable(&state, &scope, id).await?;
     let out = state
         .store
         .related(id)
         .await?
         .into_iter()
+        .filter(|r| scope.read.allows(&r.memory.project))
         .map(|r| RelatedOut {
             direction: match r.direction {
                 Direction::Outgoing => "outgoing",
@@ -424,6 +482,7 @@ enum Phase {
 struct ExportCtx {
     pool: PgPool,
     project: Option<String>,
+    readable: Option<Vec<String>>,
     vectors: bool,
     model: String,
     digest: String,
@@ -451,12 +510,14 @@ async fn next_chunk(ctx: &ExportCtx, phase: Phase) -> Result<Option<(Bytes, Phas
             let rows: Vec<MemoryLine> = sqlx::query_as(
                 "SELECT id, memory_type, title, body, tags, project, importance, created_at, updated_at, embedding_model, embedding_digest, \
                  CASE WHEN $4 THEN (embedding::vector)::real[] END AS vector \
-                 FROM memories WHERE ($1::text IS NULL OR project = $1) AND ($2::uuid IS NULL OR id > $2) ORDER BY id LIMIT $3",
+                 FROM memories WHERE ($1::text IS NULL OR project = $1) AND ($2::uuid IS NULL OR id > $2) \
+                 AND ($5::text[] IS NULL OR project = ANY($5)) ORDER BY id LIMIT $3",
             )
             .bind(ctx.project.as_deref())
             .bind(after)
             .bind(PAGE)
             .bind(ctx.vectors)
+            .bind(ctx.readable.as_deref())
             .fetch_all(&ctx.pool)
             .await?;
             let Some(last) = rows.last().map(|m| m.memory.id) else {
@@ -476,11 +537,14 @@ async fn next_chunk(ctx: &ExportCtx, phase: Phase) -> Result<Option<(Bytes, Phas
         Phase::Links { memories } => {
             let rows: Vec<LinkDto> = sqlx::query_as(
                 "SELECT from_id, to_id, link_type, strength, created_at FROM links \
-                 WHERE $1::text IS NULL OR (from_id IN (SELECT id FROM memories WHERE project = $1) \
-                   AND to_id IN (SELECT id FROM memories WHERE project = $1)) \
+                 WHERE ($1::text IS NULL OR (from_id IN (SELECT id FROM memories WHERE project = $1) \
+                   AND to_id IN (SELECT id FROM memories WHERE project = $1))) \
+                 AND ($2::text[] IS NULL OR (from_id IN (SELECT id FROM memories WHERE project = ANY($2)) \
+                   AND to_id IN (SELECT id FROM memories WHERE project = ANY($2)))) \
                  ORDER BY created_at, from_id, to_id, link_type",
             )
             .bind(ctx.project.as_deref())
+            .bind(ctx.readable.as_deref())
             .fetch_all(&ctx.pool)
             .await?;
             let links = rows.len() as u64;
@@ -521,11 +585,13 @@ fn default_true() -> bool {
 
 pub(crate) async fn export(
     State(state): State<Arc<AppState>>,
+    Extension(scope): Extension<Scope>,
     Query(p): Query<ExportParams>,
 ) -> Response {
     let ctx = Arc::new(ExportCtx {
         pool: state.store.pool().clone(),
         project: p.project,
+        readable: read_filter(&scope),
         vectors: p.vectors,
         model: state.embedder.model_id().to_owned(),
         digest: state.embedder.model_digest().to_owned(),
@@ -558,10 +624,15 @@ pub(crate) struct ImportOut {
     links_skipped: u64,
 }
 
+/// Needs a key that reads and writes every project: the skip counts reveal which ids exist.
 pub(crate) async fn import(
     State(state): State<Arc<AppState>>,
+    Extension(scope): Extension<Scope>,
     body: Bytes,
 ) -> Result<Json<ImportOut>, ApiError> {
+    if scope.read != Projects::All || scope.write != Projects::All {
+        return Err(ApiError::forbidden());
+    }
     let text =
         std::str::from_utf8(&body).map_err(|_| ApiError::bad_request("body is not UTF-8"))?;
     let mut memories = Vec::new();

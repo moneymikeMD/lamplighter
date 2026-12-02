@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Per-client API keys: a keys file of `name sha256-hex` lines, reloaded when its mtime changes so a revocation needs no restart.
+//! Per-client API keys: a keys file of `name sha256-hex [read=..] [write=..] [delete=..]` lines, reloaded when its mtime changes so a revocation needs no restart.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -27,8 +27,12 @@ pub enum KeyError {
         path: PathBuf,
         source: std::io::Error,
     },
-    #[error("keys file line {line}: expected `<name> <64 hex chars of sha256>`")]
+    #[error(
+        "keys file line {line}: expected `<name> <64 hex chars of sha256> [read=<projects|*>] [write=<projects|*>] [delete=yes|no]`"
+    )]
     Malformed { line: usize },
+    #[error("bad scope: {0}")]
+    BadScope(String),
     #[error("keys file {} holds no keys; refusing to serve without authentication", .path.display())]
     Empty { path: PathBuf },
     #[error("keys file {} is readable by group or others (mode {mode:o}); run `chmod 600` on it", .path.display())]
@@ -43,10 +47,120 @@ pub enum KeyError {
     Random(String),
 }
 
+/// The projects a key may read or write: every project, or only those named.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Projects {
+    All,
+    Only(BTreeSet<String>),
+}
+
+impl Projects {
+    pub fn allows(&self, project: &str) -> bool {
+        match self {
+            Projects::All => true,
+            Projects::Only(set) => set.contains(project),
+        }
+    }
+
+    /// Parses `*` or a comma-separated project list; a blank or whitespace-bearing name, or `*` mixed with names, is an error.
+    pub fn parse(value: &str) -> Result<Self, KeyError> {
+        let bad = || {
+            KeyError::BadScope(format!(
+                "`{value}` is not `*` or a comma-separated project list"
+            ))
+        };
+        if value == "*" {
+            return Ok(Projects::All);
+        }
+        let mut set = BTreeSet::new();
+        for p in value.split(',') {
+            if p.is_empty()
+                || p == "*"
+                || p.contains(['=', '#'])
+                || p.chars().any(char::is_whitespace)
+            {
+                return Err(bad());
+            }
+            set.insert(p.to_owned());
+        }
+        Ok(Projects::Only(set))
+    }
+
+    fn is_empty(&self) -> bool {
+        matches!(self, Projects::Only(s) if s.is_empty())
+    }
+}
+
+impl std::fmt::Display for Projects {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Projects::All => f.write_str("*"),
+            Projects::Only(set) => {
+                f.write_str(&set.iter().map(String::as_str).collect::<Vec<_>>().join(","))
+            }
+        }
+    }
+}
+
+/// What a key may do. A line without options is unscoped; a line with any option reads and writes only what it names and deletes only with `delete=yes`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Scope {
+    pub read: Projects,
+    pub write: Projects,
+    pub delete: bool,
+}
+
+impl Scope {
+    pub const fn unscoped() -> Self {
+        Scope {
+            read: Projects::All,
+            write: Projects::All,
+            delete: true,
+        }
+    }
+
+    /// The scope for a line with options but none given yet: nothing readable, nothing writable, no delete.
+    pub const fn none() -> Self {
+        Scope {
+            read: Projects::Only(BTreeSet::new()),
+            write: Projects::Only(BTreeSet::new()),
+            delete: false,
+        }
+    }
+
+    fn options(&self) -> String {
+        let mut out = Vec::new();
+        if !self.read.is_empty() {
+            out.push(format!("read={}", self.read));
+        }
+        if !self.write.is_empty() {
+            out.push(format!("write={}", self.write));
+        }
+        out.push(format!("delete={}", if self.delete { "yes" } else { "no" }));
+        out.join(" ")
+    }
+}
+
+/// A client named in the keys file and its scope; `scope` is `None` for an unscoped line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyEntry {
+    pub name: String,
+    pub scope: Option<Scope>,
+}
+
+impl std::fmt::Display for KeyEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.scope {
+            None => write!(f, "{}\tunscoped", self.name),
+            Some(s) => write!(f, "{}\t{}", self.name, s.options()),
+        }
+    }
+}
+
 struct Loaded {
     mtime: Option<SystemTime>,
     checked: Instant,
-    by_hash: HashMap<String, String>,
+    by_hash: HashMap<String, KeyEntry>,
     failed: bool,
 }
 
@@ -76,24 +190,39 @@ pub fn hash_key(key: &str) -> String {
     hex(&Sha256::digest(key.as_bytes()))
 }
 
-/// Appends a new client key to the keys file (created owner-only if absent) and returns the key, shown once.
+/// Appends a new unscoped client key to the keys file (created owner-only if absent) and returns the key, shown once.
 pub fn add_key(path: &Path, name: &str) -> Result<String, KeyError> {
+    add_scoped_key(path, name, None)
+}
+
+/// Appends a new client key with `scope` (`None` for unscoped) and returns the key, shown once.
+pub fn add_scoped_key(path: &Path, name: &str, scope: Option<&Scope>) -> Result<String, KeyError> {
     if name.is_empty() || name.chars().any(char::is_whitespace) || name.starts_with('#') {
         return Err(KeyError::BadName);
     }
     let mut lines = read_lines(path)?;
-    if parse_names(&lines)?.iter().any(|n| n == name) {
+    if parse_entries(&lines)?.iter().any(|e| e.name == name) {
         return Err(KeyError::Exists(name.to_owned()));
     }
     let key = generate_key()?;
-    lines.push(format!("{name} {}", hash_key(&key)));
+    let mut line = format!("{name} {}", hash_key(&key));
+    if let Some(s) = scope {
+        line.push(' ');
+        line.push_str(&s.options());
+    }
+    lines.push(line);
     write_lines(path, &lines)?;
     Ok(key)
 }
 
 /// Client names in the keys file.
 pub fn list_keys(path: &Path) -> Result<Vec<String>, KeyError> {
-    parse_names(&read_lines(path)?)
+    Ok(list_entries(path)?.into_iter().map(|e| e.name).collect())
+}
+
+/// Clients in the keys file with their scopes, sorted by name.
+pub fn list_entries(path: &Path) -> Result<Vec<KeyEntry>, KeyError> {
+    parse_entries(&read_lines(path)?)
 }
 
 /// Removes a client's key; the running server stops accepting it within a second.
@@ -121,11 +250,11 @@ fn read_lines(path: &Path) -> Result<Vec<String>, KeyError> {
     }
 }
 
-fn parse_names(lines: &[String]) -> Result<Vec<String>, KeyError> {
+fn parse_entries(lines: &[String]) -> Result<Vec<KeyEntry>, KeyError> {
     let by_hash = parse(&lines.join("\n"))?;
-    let mut names: Vec<String> = by_hash.into_values().collect();
-    names.sort();
-    Ok(names)
+    let mut entries: Vec<KeyEntry> = by_hash.into_values().collect();
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(entries)
 }
 
 fn write_lines(path: &Path, lines: &[String]) -> Result<(), KeyError> {
@@ -160,21 +289,59 @@ pub fn generate_key() -> Result<String, KeyError> {
     Ok(format!("{KEY_PREFIX}{}", hex(&raw)))
 }
 
-fn parse(text: &str) -> Result<HashMap<String, String>, KeyError> {
+fn parse_options<'a>(options: impl Iterator<Item = &'a str>) -> Option<Option<Scope>> {
+    let mut scope = Scope::none();
+    let (mut read, mut write, mut delete, mut any) = (false, false, false, false);
+    for opt in options {
+        any = true;
+        let (k, v) = opt.split_once('=')?;
+        let seen = match k {
+            "read" => std::mem::replace(&mut read, true),
+            "write" => std::mem::replace(&mut write, true),
+            "delete" => std::mem::replace(&mut delete, true),
+            _ => return None,
+        };
+        if seen {
+            return None;
+        }
+        match k {
+            "read" => scope.read = Projects::parse(v).ok()?,
+            "write" => scope.write = Projects::parse(v).ok()?,
+            _ => {
+                scope.delete = match v {
+                    "yes" => true,
+                    "no" => false,
+                    _ => return None,
+                }
+            }
+        }
+    }
+    Some(any.then_some(scope))
+}
+
+fn parse(text: &str) -> Result<HashMap<String, KeyEntry>, KeyError> {
     let mut by_hash = HashMap::new();
     for (i, raw) in text.lines().enumerate() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
+        let malformed = || KeyError::Malformed { line: i + 1 };
         let mut parts = line.split_whitespace();
-        let (Some(name), Some(hash), None) = (parts.next(), parts.next(), parts.next()) else {
-            return Err(KeyError::Malformed { line: i + 1 });
+        let (Some(name), Some(hash)) = (parts.next(), parts.next()) else {
+            return Err(malformed());
         };
         if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(KeyError::Malformed { line: i + 1 });
+            return Err(malformed());
         }
-        by_hash.insert(hash.to_ascii_lowercase(), name.to_owned());
+        let scope = parse_options(parts).ok_or_else(malformed)?;
+        by_hash.insert(
+            hash.to_ascii_lowercase(),
+            KeyEntry {
+                name: name.to_owned(),
+                scope,
+            },
+        );
     }
     Ok(by_hash)
 }
@@ -269,6 +436,11 @@ impl KeyStore {
 
     /// Returns the client name for a valid key.
     pub fn authenticate(&self, presented: &str) -> Option<String> {
+        self.lookup(presented).map(|e| e.name)
+    }
+
+    /// Returns the client name and scope for a valid key.
+    pub fn lookup(&self, presented: &str) -> Option<KeyEntry> {
         self.refresh();
         let hash = hash_key(presented);
         self.inner.read().ok()?.by_hash.get(&hash).cloned()
@@ -306,10 +478,12 @@ pub(crate) async fn require_key(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(str::trim);
-    match presented.and_then(|k| state.keys.authenticate(k)) {
-        Some(name) => {
+    match presented.and_then(|k| state.keys.lookup(k)) {
+        Some(KeyEntry { name, scope }) => {
             tracing::debug!(client = %name, path = %req.uri().path(), "authenticated");
             req.extensions_mut().insert(ClientName(name));
+            req.extensions_mut()
+                .insert(scope.unwrap_or_else(Scope::unscoped));
             next.run(req).await
         }
         None => {
@@ -329,7 +503,7 @@ mod tests {
     fn parse_accepts_comments_and_rejects_bad_lines() {
         let h = hash_key("lampl_x");
         let ok = parse(&format!("# c\n\nmac {h}\n")).unwrap();
-        assert_eq!(ok.get(&h).map(String::as_str), Some("mac"));
+        assert_eq!(ok.get(&h).map(|e| e.name.as_str()), Some("mac"));
         assert!(matches!(
             parse("mac nothex"),
             Err(KeyError::Malformed { line: 1 })
