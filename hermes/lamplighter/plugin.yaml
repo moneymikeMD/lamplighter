@@ -1,0 +1,5 @@
+name: lamplighter
+version: 0.1.0
+description: "lamplighter shared memory for Hermes Agent: recall before each model call, and tools to store, get and link memories."
+pip_dependencies: []
+hooks: []

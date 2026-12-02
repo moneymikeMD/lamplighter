@@ -76,3 +76,5 @@ jobs:
       - run: lefthook run pre-commit --all-files
       - name: Plugin hook selftest
         run: python3 plugin/hooks/selftest.py
+      - name: Hermes plugin selftest
+        run: python3 hermes/lamplighter/selftest.py

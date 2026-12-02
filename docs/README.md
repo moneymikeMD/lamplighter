@@ -31,6 +31,7 @@ server. This index lists every page. Agents can start from [llms.txt](../llms.tx
 | [configuration.md](configuration.md) | Every environment variable, flag and config file key |
 | [mcp.md](mcp.md) | The `lampl mcp` tools |
 | [plugin.md](plugin.md) | The Claude Code plugin, hook behaviour and its variables |
+| [hermes.md](hermes.md) | The Hermes Agent memory-provider plugin |
 | [local-mode.md](local-mode.md) | Embedded store internals and Postgres parity |
 
 ## How it works
